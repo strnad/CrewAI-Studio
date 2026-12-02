@@ -125,15 +125,45 @@ from langchain_anthropic import ChatAnthropic
 
 load_dotenv()
 
+DEFAULT_OPENAI_API_BASE = "https://api.openai.com/v1/"
+try:
+    import litellm as _litellm
+    _LITELLM_PROVIDERS = frozenset(
+        provider.value if hasattr(provider, "value") else str(provider)
+        for provider in getattr(_litellm, "provider_list", ())
+    ) | {"openai"}
+except ImportError:
+    _LITELLM_PROVIDERS = frozenset({"openai"})
+
+
+def normalize_openai_model(model, api_base=None):
+    model = model.strip()
+    if not model:
+        return model
+    if "/" in model:
+        prefix, _, _ = model.partition("/")
+        if prefix in _LITELLM_PROVIDERS:
+            return model
+        return f"openai/{model}"
+    if api_base and api_base.strip().rstrip("/") != DEFAULT_OPENAI_API_BASE.rstrip("/"):
+        return f"openai/{model}"
+    return model
+
 
 def create_openai_llm(model, temperature):
     api_key = os.getenv("OPENAI_API_KEY")
-    api_base = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1/")
+    api_base = (os.getenv("OPENAI_API_BASE") or "").strip() or DEFAULT_OPENAI_API_BASE
     if not api_key:
         raise ValueError("OpenAI API key not set in .env file")
     os.environ["OPENAI_API_KEY"] = api_key
     os.environ["OPENAI_API_BASE"] = api_base
-    return LLM(model=model, temperature=temperature, base_url=api_base)
+    normalized_model = normalize_openai_model(model, api_base=api_base)
+    return LLM(
+        model=normalized_model,
+        temperature=temperature,
+        api_key=api_key,
+        base_url=api_base,
+    )
 
 
 def create_anthropic_llm(model, temperature):
