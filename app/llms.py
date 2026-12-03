@@ -6,14 +6,60 @@ from langchain_groq import ChatGroq
 from langchain_anthropic import ChatAnthropic
 from crewai import LLM
 from langchain_openai.chat_models.base import BaseChatOpenAI
+import litellm
 from litellm import completion
+
+DEFAULT_OPENAI_API_BASE = "https://api.openai.com/v1/"
+DEFAULT_OPENAI_MODELS = ["gpt-4.1-mini", "gpt-4o-mini", "gpt-4o", "gpt-5-mini", "gpt-5-nano"]
+_LITELLM_PROVIDERS = frozenset(
+    provider.value if hasattr(provider, "value") else str(provider)
+    for provider in getattr(litellm, "provider_list", ())
+) | {"openai"}
+
+
+def _parse_models_env(var_name, default):
+    raw = os.getenv(var_name, "")
+    models = [model.strip() for model in raw.split(",") if model.strip()]
+    return models if models else list(default)
+
+
+def _is_custom_openai_base(api_base):
+    if not api_base:
+        return False
+    return api_base.strip().rstrip("/") != DEFAULT_OPENAI_API_BASE.rstrip("/")
+
+
+def normalize_openai_model(model, api_base=None):
+    """Ensure OpenAI-compatible/proxy models carry a LiteLLM provider prefix.
+
+    HuggingFace-style model IDs (e.g. ``org/model-name`` on vLLM or RunPod)
+    contain a slash whose prefix is not a LiteLLM provider, causing LiteLLM to
+    raise ``BadRequestError: LLM Provider NOT provided``. Prepending
+    ``openai/`` routes them through the OpenAI-compatible provider while
+    preserving the exact model ID sent to ``base_url``.
+    """
+    model = model.strip()
+    if not model:
+        return model
+
+    if "/" in model:
+        prefix, _, _ = model.partition("/")
+        if prefix in _LITELLM_PROVIDERS:
+            return model
+        return f"openai/{model}"
+
+    if _is_custom_openai_base(api_base):
+        return f"openai/{model}"
+
+    return model
+
 
 def load_secrets_fron_env():
     load_dotenv(override=True)
     if "env_vars" not in st.session_state:
         st.session_state.env_vars = {
             "OPENAI_API_KEY": os.getenv("OPENAI_API_KEY"),
-            "OPENAI_API_BASE": os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1/"),
+            "OPENAI_API_BASE": (os.getenv("OPENAI_API_BASE") or "").strip() or DEFAULT_OPENAI_API_BASE,
             "GROQ_API_KEY": os.getenv("GROQ_API_KEY"),
             "LMSTUDIO_API_BASE": os.getenv("LMSTUDIO_API_BASE"),
             "ANTHROPIC_API_KEY": os.getenv("ANTHROPIC_API_KEY"),
@@ -22,12 +68,13 @@ def load_secrets_fron_env():
         }
     else:
         st.session_state.env_vars = st.session_state.env_vars
+    LLM_CONFIG["OpenAI"]["models"] = _parse_models_env("OPENAI_PROXY_MODELS", DEFAULT_OPENAI_MODELS)
+    LLM_CONFIG["Ollama"]["models"] = _parse_models_env("OLLAMA_MODELS", [])
 
 def switch_environment(new_env_vars):
     for key, value in new_env_vars.items():
         if value is not None:
             os.environ[key] = value
-            st.session_state.env_vars[key] = value
 
 def restore_environment():
     for key, value in st.session_state.env_vars.items():
@@ -40,15 +87,21 @@ def safe_pop_env_var(key):
     os.environ.pop(key, None)
 
 def create_openai_llm(model, temperature):
+    api_base = (st.session_state.env_vars.get("OPENAI_API_BASE") or "").strip() or DEFAULT_OPENAI_API_BASE
     switch_environment({
-        "OPENAI_API_KEY": st.session_state.env_vars["OPENAI_API_KEY"],
-        "OPENAI_API_BASE": st.session_state.env_vars["OPENAI_API_BASE"],
+        "OPENAI_API_KEY": st.session_state.env_vars.get("OPENAI_API_KEY"),
+        "OPENAI_API_BASE": api_base,
     })
     api_key = os.getenv("OPENAI_API_KEY")
-    api_base = os.getenv("OPENAI_API_BASE")
 
     if api_key:
-        return LLM(model=model, temperature=temperature, base_url=api_base)
+        normalized_model = normalize_openai_model(model, api_base=api_base)
+        return LLM(
+            model=normalized_model,
+            temperature=temperature,
+            api_key=api_key,
+            base_url=api_base,
+        )
     else:
         raise ValueError("OpenAI API key not set in .env file")
 
@@ -129,7 +182,7 @@ def create_lmstudio_llm(model, temperature):
 
 LLM_CONFIG = {
     "OpenAI": {
-        "models": os.getenv("OPENAI_PROXY_MODELS", "").split(",") if os.getenv("OPENAI_PROXY_MODELS") else ["gpt-4.1-mini","gpt-4o-mini", "gpt-4o", "gpt-5-mini", "gpt-5-nano"],
+        "models": _parse_models_env("OPENAI_PROXY_MODELS", DEFAULT_OPENAI_MODELS),
         "create_llm": create_openai_llm,
     },
     "Groq": {
@@ -137,7 +190,7 @@ LLM_CONFIG = {
         "create_llm": create_groq_llm,
     },
     "Ollama": {
-        "models": os.getenv("OLLAMA_MODELS", "").split(",") if os.getenv("OLLAMA_MODELS") else [],
+        "models": _parse_models_env("OLLAMA_MODELS", []),
         "create_llm": create_ollama_llm,
     },
     "Anthropic": {
